@@ -64,8 +64,15 @@ func _run() -> void:
 	_check(guided.register_frog_action("saltar"), "frog touch accepted")
 	_check(guided.frog_count == 1 and guided_events[-1].get("gesture") == "saltar", "frog count and gesture event")
 	_check(guided.complete_guided_action(), "frog movement completed")
+	var profile_test_path := "user://test-profiles-%s.json" % Crypto.new().generate_random_bytes(8).hex_encode()
+	ProjectSettings.set_setting("makipura/profile_store_path", profile_test_path)
 	var app: Control = load("res://scenes/main.tscn").instantiate()
 	root.add_child(app)
+	app._select_local_profile("agustin-demo")
+	app.session.activate_profile()
+	app.session.begin_checkin()
+	app.session.finish_checkin(true)
+	app.session.enter_mural()
 	app.sound_enabled = false
 	await process_frame
 	_check(app.session.screen == SessionScript.Screen.MURAL, "demo opens on mural")
@@ -118,15 +125,16 @@ func _run() -> void:
 	_check(routine_button != null, "routine navigation exists")
 	if routine_button != null:
 		routine_button.pressed.emit()
-		_check(app.session.screen == SessionScript.Screen.ROUTINE, "UI opens routine")
-		var next_button := _find_button(app, "Estoy listo para seguir")
-		_check(next_button != null, "routine action exists")
+		_check(app.session.screen == SessionScript.Screen.AGENDA, "UI opens personalized agenda")
+		var next_button := _find_button(app, "Comenzar · Un juego de movimiento")
+		_check(next_button != null, "agenda start action exists")
 		if next_button != null:
 			next_button.pressed.emit()
-			_check(app.session.routine_index == 1, "demo advances routine")
-		var routine_back := _find_button(app, "←  Volver a elegir")
-		if routine_back != null:
-			routine_back.pressed.emit()
+			_check(app.session.screen == SessionScript.Screen.DANCE, "agenda launches configured activity")
+			app._complete_guided_action()
+			_check(app.session.routine_index == 1, "completion advances agenda")
+		app._back_mural()
+
 	var communication_button := _find_button(app, "Quiero decir")
 	_check(communication_button != null, "communication navigation exists")
 	if communication_button != null:
@@ -164,6 +172,8 @@ func _run() -> void:
 		if touch_frog != null:
 			touch_frog.pressed.emit()
 			_check(app.session.frog_count == 1, "frog touch counted")
+	if FileAccess.file_exists(profile_test_path):
+		DirAccess.remove_absolute(ProjectSettings.globalize_path(profile_test_path))
 	app.queue_free()
 	await process_frame
 	await process_frame

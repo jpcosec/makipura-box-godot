@@ -10,6 +10,16 @@ func _capture() -> void:
 	root.add_child(scene)
 	await process_frame
 	var screen := OS.get_environment("MAKIPURA_CAPTURE_SCREEN")
+	if screen != "lobby":
+		scene._select_local_profile("agustin-demo")
+	if screen not in ["profile", "lobby"]:
+		scene.session.activate_profile()
+	if screen not in ["profile", "welcome", "lobby"]:
+		scene.session.begin_checkin()
+	if screen not in ["profile", "welcome", "checkin", "lobby"]:
+		scene.session.finish_checkin(true)
+	if screen not in ["profile", "welcome", "checkin", "agenda", "lobby"]:
+		scene.session.enter_mural()
 	if screen == "pause":
 		_find_button(scene, "Pausa").pressed.emit()
 	elif screen == "routine":

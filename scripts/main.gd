@@ -1,6 +1,10 @@
 extends Control
 
 const BoxSessionModel = preload("res://scripts/box_session.gd")
+const ProfileStore = preload("res://scripts/profile_store.gd")
+const ProfileLobby = preload("res://scripts/profile_lobby.gd")
+const ArrivalFlow = preload("res://scripts/arrival_flow.gd")
+const DanceActivity = preload("res://scripts/dance_activity.gd")
 const RealtimeClient = preload("res://scripts/realtime_client.gd")
 const FOX = preload("res://assets/zorro.jpg")
 const FROG = preload("res://assets/ranita.svg")
@@ -32,6 +36,7 @@ const AMBER_LINE := Color("#F3D487")
 const GREEN := Color("#007D5A")
 const GREEN_LINE := Color("#AAF0D4")
 
+var profiles: RefCounted
 var session: RefCounted
 var client: Node
 var demo_enabled: bool = true
@@ -52,6 +57,7 @@ var _breath_hint: Label
 var _breath_countdown: Label
 var _breath_progress: ProgressBar
 var _breath_picture: TextureRect
+var _dance_state: Dictionary = {}
 var _dance_rhythm_on: bool = false
 var _dance_elapsed: float = 0.0
 var _frog_mode: String = "saltar"
@@ -85,26 +91,97 @@ func _ready() -> void:
 	demo_enabled = bool(ProjectSettings.get_setting("makipura/demo/enabled", true)) and environment_url.is_empty()
 	client.configure(environment_url if not environment_url.is_empty() else str(ProjectSettings.get_setting("makipura/server/url", "")))
 	if demo_enabled:
-		session.start_session({
-			"session_id": "demo-local",
-			"activities": [
-				{"id": "juego", "type": "game", "title": "Juego", "instruction": "Toca las figuras"},
-				{"id": "movimiento", "type": "movement", "title": "Movimiento", "instruction": "Muévete a tu ritmo con tu terapeuta"}
-			],
-			"routine": [
-				{"id": "elegir", "title": "Elegir qué hacer"},
-				{"id": "actividad", "title": "Jugar o moverme"},
-				{"id": "calma", "title": "Descansar y respirar"}
-			],
-			"communication": [
-				{"id": "ayuda", "label": "Necesito ayuda"},
-				{"id": "pausa", "label": "Quiero una pausa"},
-				{"id": "bien", "label": "Estoy bien"},
-				{"id": "otro", "label": "Quiero otra cosa"}
-			]
-		})
+		profiles = ProfileStore.new(str(ProjectSettings.get_setting("makipura/profile_store_path", "user://profiles.json")))
+		session.leave_session()
 	else:
 		_render()
+
+
+func _select_local_profile(profile_id: String) -> void:
+	if not demo_enabled:
+		return
+	for profile: Dictionary in profiles.profiles:
+		if profile.id == profile_id:
+			_start_local_profile(profile)
+			return
+
+
+func _create_local_profile(name: String) -> void:
+	var profile: Dictionary = profiles.create_profile(name)
+	if not profile.is_empty():
+		_start_local_profile(profile)
+
+
+func _start_local_profile(profile: Dictionary) -> void:
+	_reset_local_state()
+	sound_enabled = profile.audio_enabled
+	reduced_motion = profile.reduced_motion
+	session.start_session({
+		"session_id": "local-%s-%s" % [profile.id, Crypto.new().generate_random_bytes(8).hex_encode()],
+		"require_activation": true,
+		"child_profile": profile.duplicate(true),
+		"sensory": {"audio_enabled": profile.audio_enabled, "reduced_motion": profile.reduced_motion},
+		"activities": [
+			{"id": "juego", "type": "game", "title": "Juego", "instruction": "Toca las figuras"},
+			{"id": "movimiento", "type": "movement", "title": "Movimiento", "instruction": "Muévete a tu ritmo con tu terapeuta"}
+		],
+		"routine": [
+			{"id": "movimiento", "title": "Un juego de movimiento", "route": profile.movement},
+			{"id": "aprendizaje", "title": "Aprender jugando", "route": "game"},
+			{"id": "eleccion", "title": "Una actividad que tú eliges", "route": "choice"}
+		],
+		"communication": [
+			{"id": "ayuda", "label": "Necesito ayuda"},
+			{"id": "pausa", "label": "Quiero una pausa"},
+			{"id": "bien", "label": "Estoy bien"},
+			{"id": "otro", "label": "Quiero otra cosa"}
+		]
+	})
+
+
+func _activate_local_profile() -> void:
+	if demo_enabled:
+		var profile: Dictionary = session.child_profile.duplicate(true)
+		profile.audio_enabled = sound_enabled
+		profile.reduced_motion = reduced_motion
+		profile.movement = session.routine[0].route if not session.routine.is_empty() else "baile"
+		if not profiles.update_profile(profile):
+			_toast = profiles.error
+			_render()
+			return
+	_toast = ""
+	session.activate_profile()
+
+
+func _reset_local_state() -> void:
+	_game_taps.clear()
+	_dance_state.clear()
+	_dance_rhythm_on = false
+	_dance_elapsed = 0.0
+	_breath_phase = 0
+	_breath_elapsed = 0.0
+	_breath_pace = 0
+	_frog_mode = "saltar"
+	_toast = ""
+	_help_event_id = ""
+	for player: AudioStreamPlayer in [_feedback_player, _chime_player, _beat_player]:
+		player.stop()
+
+
+func _exit_session() -> void:
+	_reset_local_state()
+	sound_enabled = true
+	reduced_motion = false
+	session.leave_session(demo_enabled)
+
+
+func _exit_button(parent: Control) -> void:
+	if session.screen in [BoxSessionModel.Screen.WAITING, BoxSessionModel.Screen.LOBBY]:
+		return
+	var exit := _mural_small_button("Salir", _exit_session)
+	exit.custom_minimum_size.x = 90
+	exit.tooltip_text = "Cerrar sesión y elegir otro perfil"
+	parent.add_child(exit)
 
 
 func _process(delta: float) -> void:
@@ -135,6 +212,18 @@ func _render() -> void:
 	_screen_root = Control.new()
 	_screen_root.set_anchors_preset(Control.PRESET_FULL_RECT)
 	add_child(_screen_root)
+	if session.screen == BoxSessionModel.Screen.LOBBY:
+		var lobby := ProfileLobby.new()
+		lobby.set_anchors_preset(Control.PRESET_FULL_RECT)
+		_screen_root.add_child(lobby)
+		lobby.setup(self)
+		return
+	if session.screen in [BoxSessionModel.Screen.PROFILE, BoxSessionModel.Screen.WELCOME, BoxSessionModel.Screen.CHECKIN, BoxSessionModel.Screen.AGENDA]:
+		var arrival := ArrivalFlow.new()
+		arrival.set_anchors_preset(Control.PRESET_FULL_RECT)
+		_screen_root.add_child(arrival)
+		arrival.setup(self)
+		return
 	if session.screen == BoxSessionModel.Screen.MURAL:
 		_build_mural(_screen_root)
 		return
@@ -237,6 +326,7 @@ func _build_mural(parent: Control) -> void:
 	home.disabled = session.activities.is_empty()
 	home.pressed.connect(_open_picker)
 	header.add_child(home)
+	_exit_button(header)
 	var moods := HBoxContainer.new()
 	moods.size_flags_vertical = Control.SIZE_EXPAND_FILL
 	moods.add_theme_constant_override("separation", 22)
@@ -324,6 +414,12 @@ func _mural_small_button(title: String, callback: Callable) -> Button:
 
 
 func _build_guided_action(parent: Control) -> void:
+	if session.screen == BoxSessionModel.Screen.DANCE:
+		var dance := DanceActivity.new()
+		dance.set_anchors_preset(Control.PRESET_FULL_RECT)
+		parent.add_child(dance)
+		dance.setup(self, _dance_state)
+		return
 	if session.screen == BoxSessionModel.Screen.FROG:
 		_build_frog_action(parent)
 		return
@@ -349,15 +445,17 @@ func _build_guided_action(parent: Control) -> void:
 	var top_spacer := Control.new()
 	top_spacer.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	top_controls.add_child(top_spacer)
+	_session_navigation(top_controls)
 	var pause := _button("Pausa", SAND, AMBER, AMBER_LINE)
 	pause.custom_minimum_size = Vector2(150, 62)
 	pause.pressed.connect(_pause)
 	top_controls.add_child(pause)
+	_exit_button(top_controls)
 	var is_breath: bool = session.screen == BoxSessionModel.Screen.BREATH
 	var heading := _label("Respiremos juntos" if is_breath else "¡Vamos a movernos!", 48, INK)
 	heading.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 	layout.add_child(heading)
-	var subtitle := _label("Inhala cuando crece, exhala cuando baja" if is_breath else "Baila y muévete a tu ritmo con tu terapeuta", 24, TEAL)
+	var subtitle := _label(_toast if not _toast.is_empty() else ("Inhala cuando crece, exhala cuando baja" if is_breath else "Baila y muévete a tu ritmo con tu terapeuta"), 24, TEAL)
 	subtitle.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 	layout.add_child(subtitle)
 	var center := CenterContainer.new()
@@ -425,11 +523,17 @@ func _build_frog_action(parent: Control) -> void:
 	back.custom_minimum_size = Vector2(230, 58)
 	back.size_flags_horizontal = Control.SIZE_SHRINK_BEGIN
 	back.pressed.connect(_back_mural)
-	layout.add_child(back)
+	var navigation := HBoxContainer.new()
+	navigation.add_theme_constant_override("separation", 12)
+	layout.add_child(navigation)
+	navigation.add_child(back)
+	_session_navigation(navigation)
+	navigation.add_child(_mural_small_button("Ayuda", _request_help))
+	_exit_button(navigation)
 	var heading := _label("¡Salta con la Ranita!", 43, INK)
 	heading.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 	layout.add_child(heading)
-	var subtitle := _label("Toca a la ranita y muévete a tu ritmo", 20, TEAL)
+	var subtitle := _label(_toast if not _toast.is_empty() else "Toca a la ranita y muévete a tu ritmo", 20, TEAL)
 	subtitle.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 	layout.add_child(subtitle)
 	var pad_center := CenterContainer.new()
@@ -538,6 +642,8 @@ func _build_header(parent: VBoxContainer) -> void:
 		sound_button.add_theme_font_size_override("font_size", 17)
 		sound_button.pressed.connect(_toggle_sound)
 		row.add_child(sound_button)
+
+	_exit_button(row)
 
 
 func _build_home(parent: VBoxContainer) -> void:
@@ -657,6 +763,10 @@ func _build_communication(parent: VBoxContainer) -> void:
 		var button := _button(str(option["label"]), color, TEAL, border)
 		button.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 		button.size_flags_vertical = Control.SIZE_EXPAND_FILL
+		if session.child_profile.get("support_mode") == "visual":
+			button.icon = {"ayuda": HELP_ICON, "pausa": PAUSE_ICON, "bien": MOOD_BIEN, "otro": RABBIT_ICON}.get(str(option["id"]), RABBIT_ICON)
+			button.expand_icon = true
+			button.add_theme_constant_override("icon_max_width", 64)
 		button.custom_minimum_size = Vector2(430, 150)
 		button.add_theme_font_size_override("font_size", 25)
 		button.pressed.connect(_choose_communication.bind(str(option["id"])))
@@ -799,11 +909,16 @@ func _build_footer(parent: VBoxContainer) -> void:
 		pause_button.pressed.connect(_pause)
 		row.add_child(pause_button)
 	var center_text := _toast if not _toast.is_empty() else "Tu terapeuta acompaña cada paso contigo"
+	var center_box := VBoxContainer.new()
+	center_box.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	row.add_child(center_box)
+	_session_navigation(center_box)
 	var message := _label(center_text, 15, MUTED)
+	message.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	message.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	message.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
 	message.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
-	row.add_child(message)
+	center_box.add_child(message)
 	if session.screen in [BoxSessionModel.Screen.HOME, BoxSessionModel.Screen.ROUTINE, BoxSessionModel.Screen.COMMUNICATION, BoxSessionModel.Screen.ACTIVITY, BoxSessionModel.Screen.PAUSED]:
 		var help_button := _footer_action("Necesito ayuda", "Avisar a mi terapeuta", HELP_ICON, CORAL, Color("#8A2446"), Color("#F5A9B8"))
 		help_button.custom_minimum_size = Vector2(270, 80)
@@ -1015,6 +1130,7 @@ func _choose_mural_action(action_id: String) -> void:
 		"baile":
 			_sound_feedback()
 			_dance_rhythm_on = false
+			_dance_state.clear()
 			session.begin_guided_action("baile")
 		"moverme":
 			_start_movement()
@@ -1115,10 +1231,25 @@ func _complete_guided_action() -> void:
 	session.complete_guided_action()
 
 
+func _session_navigation(parent: Control) -> void:
+	if session.child_profile.is_empty() or not session.agenda_seen or session.screen in [BoxSessionModel.Screen.PAUSED, BoxSessionModel.Screen.CLOSED, BoxSessionModel.Screen.WAITING]:
+		return
+	var row := HBoxContainer.new()
+	row.alignment = BoxContainer.ALIGNMENT_CENTER
+	row.add_theme_constant_override("separation", 10)
+	parent.add_child(row)
+	row.add_child(_mural_small_button("Mi agenda", _show_routine))
+	if session.screen != BoxSessionModel.Screen.COMMUNICATION:
+		row.add_child(_mural_small_button("Quiero decir", _show_communication))
+
+
 func _show_routine() -> void:
 	_sound_feedback()
 	_toast = ""
-	session.enter_routine()
+	if not session.child_profile.is_empty():
+		session.open_agenda()
+	else:
+		session.enter_routine()
 
 
 func _show_communication() -> void:
@@ -1221,6 +1352,8 @@ func _on_server_message(message: Dictionary) -> void:
 				_toast = ""
 				_breath_phase = 0
 				_breath_elapsed = 0.0
+				_dance_state.clear()
+				_render()
 		"PAUSE_SESSION":
 			session.pause_from_therapist()
 		"RESUME_SESSION":

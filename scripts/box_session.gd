@@ -3,7 +3,7 @@ extends RefCounted
 signal changed
 signal event_created(payload: Dictionary)
 
-enum Screen { WAITING, HOME, ROUTINE, COMMUNICATION, ACTIVITY, PAUSED, CLOSED, MURAL, BREATH, DANCE, FROG }
+enum Screen { WAITING, HOME, ROUTINE, COMMUNICATION, ACTIVITY, PAUSED, CLOSED, MURAL, BREATH, DANCE, FROG, PROFILE, WELCOME, CHECKIN, AGENDA, LOBBY }
 
 var screen: Screen = Screen.WAITING
 var session_id: String = ""
@@ -18,6 +18,12 @@ var audio_enabled: bool = true
 var reduced_motion: bool = false
 var breath_pace: String = "normal"
 var paused_from: Screen = Screen.HOME
+var child_profile: Dictionary = {}
+var agenda_running: bool = false
+var agenda_finished: bool = false
+var agenda_seen: bool = false
+var communication_from: Screen = Screen.MURAL
+var agenda_from: Screen = Screen.MURAL
 var _event_sequence: int = 0
 
 
@@ -57,7 +63,10 @@ func start_session(data: Dictionary) -> bool:
 		var step_title := str(step.get("title", "")).strip_edges()
 		if step_id.is_empty() or step_title.is_empty():
 			continue
-		accepted_routine.append({"id": step_id.substr(0, 48), "title": step_title.substr(0, 42)})
+		var route := str(step.get("route", "choice"))
+		if route not in ["baile", "moverme", "respirar", "game", "choice"]:
+			route = "choice"
+		accepted_routine.append({"id": step_id.substr(0, 48), "title": step_title.substr(0, 42), "route": route})
 		if accepted_routine.size() == 6:
 			break
 	var accepted_communication: Array[Dictionary] = []
@@ -87,7 +96,19 @@ func start_session(data: Dictionary) -> bool:
 	reduced_motion = sensory.get("reduced_motion", false) == true
 	breath_pace = "slow" if sensory.get("breath_pace", "normal") == "slow" else "normal"
 	_event_sequence = 0
-	screen = Screen.MURAL
+	child_profile = {}
+	var raw_profile: Variant = data.get("child_profile", {})
+	if raw_profile is Dictionary:
+		var child_name := str(raw_profile.get("name", "")).strip_edges().substr(0, 48)
+		if not child_name.is_empty():
+			child_profile = {"id": str(raw_profile.get("id", "demo")).substr(0, 64), "name": child_name,
+				"support_mode": "text" if raw_profile.get("support_mode") == "text" else "visual"}
+	agenda_running = false
+	agenda_finished = false
+	agenda_seen = false
+	communication_from = Screen.MURAL
+	agenda_from = Screen.MURAL
+	screen = (Screen.PROFILE if data.get("require_activation", false) == true else Screen.WELCOME) if not child_profile.is_empty() else Screen.MURAL
 	changed.emit()
 	return true
 
@@ -114,7 +135,7 @@ func enter_picker() -> bool:
 
 
 func enter_mural() -> bool:
-	if screen in [Screen.WAITING, Screen.CLOSED, Screen.PAUSED]:
+	if screen in [Screen.WAITING, Screen.CLOSED, Screen.PAUSED, Screen.PROFILE, Screen.WELCOME, Screen.CHECKIN, Screen.LOBBY]:
 		return false
 	screen = Screen.MURAL
 	changed.emit()
@@ -122,7 +143,7 @@ func enter_mural() -> bool:
 
 
 func select_emotion(emotion_id: String) -> bool:
-	if screen != Screen.MURAL or emotion_id not in ["bien", "tranquilo", "triste", "enojado"]:
+	if screen not in [Screen.MURAL, Screen.CHECKIN] or emotion_id not in ["bien", "tranquilo", "triste", "enojado", "no_se", "prefiero_no_decir"]:
 		return false
 	selected_emotion_id = emotion_id
 	_create_event("emotion_selected", "", {"emotion_id": emotion_id})
@@ -145,7 +166,7 @@ func complete_guided_action() -> bool:
 		return false
 	var action_id := "respirar" if screen == Screen.BREATH else ("moverme" if screen == Screen.FROG else "baile")
 	_create_event("guided_action_completed", "", {"guided_action_id": action_id})
-	screen = Screen.MURAL
+	_finish_agenda_step()
 	changed.emit()
 	return true
 
@@ -168,8 +189,9 @@ func enter_routine() -> bool:
 
 
 func enter_communication() -> bool:
-	if screen not in [Screen.HOME, Screen.MURAL] or communication_options.is_empty():
+	if screen in [Screen.WAITING, Screen.CLOSED, Screen.PROFILE, Screen.COMMUNICATION, Screen.LOBBY] or communication_options.is_empty():
 		return false
+	communication_from = screen
 	screen = Screen.COMMUNICATION
 	changed.emit()
 	return true
@@ -178,7 +200,7 @@ func enter_communication() -> bool:
 func return_home() -> bool:
 	if screen not in [Screen.ROUTINE, Screen.COMMUNICATION, Screen.HOME]:
 		return false
-	screen = Screen.MURAL
+	screen = communication_from if screen == Screen.COMMUNICATION else Screen.MURAL
 	changed.emit()
 	return true
 
@@ -204,6 +226,7 @@ func set_routine_index_from_therapist(index: int) -> bool:
 	if index < 0 or index >= routine.size() or screen in [Screen.WAITING, Screen.CLOSED]:
 		return false
 	routine_index = index
+	agenda_finished = false
 	changed.emit()
 	return true
 
@@ -234,20 +257,20 @@ func complete_activity() -> bool:
 		return false
 	_create_event("activity_completed", selected_activity_id)
 	selected_activity_id = ""
-	screen = Screen.MURAL
+	_finish_agenda_step()
 	changed.emit()
 	return true
 
 
 func request_help() -> bool:
-	if screen not in [Screen.HOME, Screen.MURAL, Screen.ROUTINE, Screen.COMMUNICATION, Screen.ACTIVITY, Screen.BREATH, Screen.DANCE, Screen.FROG, Screen.PAUSED]:
+	if screen not in [Screen.HOME, Screen.MURAL, Screen.ROUTINE, Screen.COMMUNICATION, Screen.ACTIVITY, Screen.BREATH, Screen.DANCE, Screen.FROG, Screen.PAUSED, Screen.WELCOME, Screen.CHECKIN, Screen.AGENDA]:
 		return false
 	_create_event("help_requested", selected_activity_id)
 	return true
 
 
 func pause() -> bool:
-	if screen not in [Screen.HOME, Screen.MURAL, Screen.ROUTINE, Screen.COMMUNICATION, Screen.ACTIVITY, Screen.BREATH, Screen.DANCE, Screen.FROG]:
+	if screen not in [Screen.HOME, Screen.MURAL, Screen.ROUTINE, Screen.COMMUNICATION, Screen.ACTIVITY, Screen.BREATH, Screen.DANCE, Screen.FROG, Screen.WELCOME, Screen.CHECKIN, Screen.AGENDA]:
 		return false
 	paused_from = screen
 	screen = Screen.PAUSED
@@ -265,7 +288,7 @@ func resume_from_therapist() -> bool:
 
 
 func pause_from_therapist() -> bool:
-	if screen not in [Screen.HOME, Screen.MURAL, Screen.ROUTINE, Screen.COMMUNICATION, Screen.ACTIVITY, Screen.BREATH, Screen.DANCE, Screen.FROG]:
+	if screen not in [Screen.HOME, Screen.MURAL, Screen.ROUTINE, Screen.COMMUNICATION, Screen.ACTIVITY, Screen.BREATH, Screen.DANCE, Screen.FROG, Screen.WELCOME, Screen.CHECKIN, Screen.AGENDA]:
 		return false
 	paused_from = screen
 	screen = Screen.PAUSED
@@ -274,11 +297,119 @@ func pause_from_therapist() -> bool:
 
 
 func end_from_therapist() -> bool:
-	if screen in [Screen.WAITING, Screen.CLOSED]:
+	if screen in [Screen.WAITING, Screen.CLOSED, Screen.LOBBY]:
 		return false
 	screen = Screen.CLOSED
 	changed.emit()
 	return true
+
+
+func leave_session(local: bool = true) -> void:
+	if not session_id.is_empty() and screen not in [Screen.LOBBY, Screen.WAITING]:
+		_create_event("session_left", "")
+	session_id = ""
+	child_profile = {}
+	activities.clear()
+	routine.clear()
+	communication_options.clear()
+	routine_index = 0
+	selected_emotion_id = ""
+	selected_activity_id = ""
+	frog_count = 0
+	agenda_running = false
+	agenda_finished = false
+	agenda_seen = false
+	communication_from = Screen.MURAL
+	agenda_from = Screen.MURAL
+	paused_from = Screen.MURAL
+	audio_enabled = true
+	reduced_motion = false
+	breath_pace = "normal"
+	_event_sequence = 0
+	screen = Screen.LOBBY if local else Screen.WAITING
+	changed.emit()
+
+
+func activate_profile() -> bool:
+	if screen != Screen.PROFILE or child_profile.is_empty():
+		return false
+	screen = Screen.WELCOME
+	_create_event("profile_activated", "", {"profile_id": child_profile.id})
+	changed.emit()
+	return true
+
+
+func begin_checkin() -> bool:
+	if screen != Screen.WELCOME:
+		return false
+	screen = Screen.CHECKIN
+	changed.emit()
+	return true
+
+
+func finish_checkin(deferred: bool = false) -> bool:
+	if screen != Screen.CHECKIN or (selected_emotion_id.is_empty() and not deferred):
+		return false
+	if deferred:
+		_create_event("checkin_deferred", "")
+	screen = Screen.AGENDA if not routine.is_empty() else Screen.MURAL
+	agenda_seen = true
+	changed.emit()
+	return true
+
+
+func open_agenda() -> bool:
+	if child_profile.is_empty() or routine.is_empty() or not agenda_seen or screen in [Screen.WAITING, Screen.CLOSED, Screen.PROFILE, Screen.WELCOME, Screen.CHECKIN, Screen.AGENDA, Screen.PAUSED]:
+		return false
+	agenda_from = screen
+	screen = Screen.AGENDA
+	changed.emit()
+	return true
+
+
+func resume_agenda_activity() -> bool:
+	if screen != Screen.AGENDA or not agenda_running:
+		return false
+	screen = agenda_from
+	changed.emit()
+	return true
+
+
+func start_agenda_step() -> bool:
+	if screen != Screen.AGENDA or agenda_running or agenda_finished or current_step().is_empty():
+		return false
+	var route := str(current_step().get("route", "choice"))
+	if route == "game" and not activities.any(func(item: Dictionary) -> bool: return item.type == "game"):
+		return false
+	_create_event("step_ready", "", {"step_id": current_step().id})
+	agenda_running = true
+	if route in ["baile", "moverme", "respirar"]:
+		screen = Screen.MURAL
+		begin_guided_action(route)
+	else:
+		screen = Screen.HOME
+		if route == "game":
+			for activity: Dictionary in activities:
+				if activity.type == "game":
+					choose_activity(activity.id)
+					break
+		else:
+			changed.emit()
+	agenda_from = screen
+	return true
+
+
+func _finish_agenda_step() -> void:
+	if not agenda_running:
+		screen = Screen.MURAL
+		return
+	_create_event("step_completed", "", {"step_id": current_step().id})
+	agenda_running = false
+	if routine_index + 1 < routine.size():
+		routine_index += 1
+	else:
+		agenda_finished = true
+	screen = Screen.AGENDA
 
 
 func _create_event(action: String, activity_id: String, details: Dictionary = {}) -> void:
